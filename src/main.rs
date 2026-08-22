@@ -1,10 +1,11 @@
 #![windows_subsystem = "windows"]
 use std::num::NonZeroU32;
+use std::time::{Duration, Instant};
 
 use softbuffer::{Context, Surface};
 use soloud::{audio, AudioExt, LoadExt, Soloud};
 use tiny_skia::{Color, Paint, Pixmap, PixmapPaint, Transform};
-use winit::{dpi::LogicalSize, event::{Event, MouseButton, WindowEvent}, event_loop::EventLoop, keyboard::{Key, NamedKey}, platform::windows::WindowBuilderExtWindows, window::{WindowBuilder, WindowButtons}};
+use winit::{dpi::LogicalSize, event::{Event, MouseButton, StartCause, WindowEvent}, event_loop::{ControlFlow, EventLoop}, keyboard::{Key, NamedKey}, platform::windows::WindowBuilderExtWindows, window::{WindowBuilder, WindowButtons}};
 
 fn main() {
     let mut hovering = false;
@@ -24,13 +25,17 @@ fn main() {
 
     let context = Context::new(&window).unwrap();
     let mut surface = Surface::new(&context, &window).unwrap();
+    let mut surf_w: u32 = 0;
+    let mut surf_h: u32 = 0;
     let mut pixmap = Pixmap::new((200 as f64 * window.scale_factor()) as u32, (200 as f64 * window.scale_factor()) as u32).unwrap();
 
     let pixmap_btn = Pixmap::decode_png(include_bytes!("./ono.png")).unwrap();
+    let mut btn_cache: Option<Pixmap> = None;
     let mut paint = Paint::default();
     paint.anti_alias = true;
 
     let mut pressing = false;
+    let mut press_deadline: Option<Instant> = None;
 
     let sl = Soloud::default().unwrap();
     let mut b1 = audio::Wav::default();
@@ -46,6 +51,26 @@ fn main() {
 
     event_loop.run(|event, elwt| {
         match event {
+            Event::NewEvents(cause) => {
+                match cause {
+                    StartCause::ResumeTimeReached { .. } => {
+                        if pressing {
+                            sl.play(&b2);
+                            pressing = false;
+                            press_deadline = None;
+                            window.request_redraw();
+                        }
+                        elwt.set_control_flow(ControlFlow::Wait);
+                    }
+                    _ => {
+                        if pressing {
+                            if let Some(d) = press_deadline {
+                                elwt.set_control_flow(ControlFlow::WaitUntil(d));
+                            }
+                        }
+                    }
+                }
+            }
             Event::Resumed => {
                 window.set_visible(true);
             },
@@ -71,57 +96,76 @@ fn main() {
                         } => {
                             if state.is_pressed() {
                                 if button == &MouseButton::Left {
-                                    window.drag_window().unwrap();
-                                }
-
-                                if button == &MouseButton::Left {
                                     sl.stop_all();
                                     sl.play(&b1);
                                     pressing = true;
-                                    {
-                                    match current_audio {
-                                        0 => sl.play(&om),
-                                        1 => sl.play(&ym),
-                                        _ => sl.play(&on),
+                                    let len = match current_audio {
+                                        0 => om.length(),
+                                        1 => ym.length(),
+                                        _ => on.length(),
                                     };
-                                    }
+                                    sl.play(match current_audio {
+                                        0 => &om,
+                                        1 => &ym,
+                                        _ => &on,
+                                    });
                                     current_audio = (current_audio + 1) % 3;
+                                    press_deadline = Some(Instant::now() + Duration::from_secs_f64(len as f64));
+                                    if let Some(d) = press_deadline {
+                                        elwt.set_control_flow(ControlFlow::WaitUntil(d));
+                                    }
                                     window.request_redraw();
+                                    window.drag_window().unwrap();
                                 }
 
-                            } else {
-                                if button == &MouseButton::Left {
-                                    sl.play(&b2);
-                                    pressing = false;
-                                    window.request_redraw();
-                                }
-                                }
+                            }
                         }
                         WindowEvent::CloseRequested => {
                             elwt.exit();
                         }
                         WindowEvent::RedrawRequested => {
-                            pixmap.fill(Color::TRANSPARENT);
                             let scale_factor: f32 = window.scale_factor() as f32;
-                            pixmap = Pixmap::new((200 as f32 * scale_factor) as u32, (200 as f32 * scale_factor) as u32).unwrap();
+                            let w = (200.0f32 * scale_factor) as u32;
+                            let h = (200.0f32 * scale_factor) as u32;
+                            if pixmap.width() != w || pixmap.height() != h {
+                                pixmap = Pixmap::new(w, h).unwrap();
+                                btn_cache = None;
+                            }
+                            pixmap.fill(Color::TRANSPARENT);
 
+                            if btn_cache.is_none() {
+                                let mut bc = Pixmap::new(w, h).unwrap();
+                                bc.fill(Color::TRANSPARENT);
+                                let t = Transform::identity().pre_scale(scale_factor, scale_factor);
+                                bc.draw_pixmap(0, 0, pixmap_btn.as_ref(), &PixmapPaint {
+                                        opacity: 1.0,
+                                        blend_mode: tiny_skia::BlendMode::Color,
+                                        quality: tiny_skia::FilterQuality::Bicubic,
+                                }, t, None);
+                                btn_cache = Some(bc);
+                            }
 
-                            let mut transf = if pressing {
-                                let x = (window.inner_size().width as f32 - window.inner_size().width as f32 * 0.9) / 2.0;
-                                Transform::identity().pre_translate(x / scale_factor, x / scale_factor).pre_scale(0.9, 0.9)
+                            let transf = if pressing {
+                                let x = (w as f32) * 0.05;
+                                Transform::identity().pre_translate(x, x).pre_scale(0.9, 0.9)
                             } else {
-                                Transform::identity().pre_scale(1.0, 1.0)
+                                Transform::identity()
                             };
-                            transf = transf.post_scale(scale_factor, scale_factor);
 
-                            pixmap.draw_pixmap(0, 0, pixmap_btn.as_ref(), &PixmapPaint {
+                            pixmap.draw_pixmap(0, 0, btn_cache.as_ref().unwrap().as_ref(), &PixmapPaint {
                                     opacity: 1.0,
                                     blend_mode: tiny_skia::BlendMode::Color,
-                                    quality: tiny_skia::FilterQuality::Bicubic,
+                                    quality: tiny_skia::FilterQuality::Nearest,
                             }, transf, None);
 
                             // 渲染
-                            surface.resize(NonZeroU32::new(window.inner_size().width).unwrap(), NonZeroU32::new(window.inner_size().height).unwrap()).unwrap();
+                            let iw = window.inner_size().width;
+                            let ih = window.inner_size().height;
+                            if iw != surf_w || ih != surf_h {
+                                surface.resize(NonZeroU32::new(iw).unwrap(), NonZeroU32::new(ih).unwrap()).unwrap();
+                                surf_w = iw;
+                                surf_h = ih;
+                            }
                             let mut buffer = surface.buffer_mut().unwrap();
                             let data = pixmap.data();
                             let (width, height) = (pixmap.width(), pixmap.height());
